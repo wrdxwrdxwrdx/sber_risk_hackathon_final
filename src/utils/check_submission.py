@@ -1,203 +1,156 @@
 from __future__ import annotations
 
-import os
-import shutil
-import subprocess
-import sys
-import time
+import re
 from pathlib import Path
-
-import pandas as pd
-
-try:
-    import tomllib  # py3.11+
-except ModuleNotFoundError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore
-
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / "data"
 OUTPUT_DIR = ROOT / "output"
-PYPROJECT_PATH = ROOT / "pyproject.toml"
-RUN_PATH = ROOT / "run.py"
 ENV_PATH = ROOT / ".env"
+DEFAULT_QUESTIONS_PATH = DATA_DIR / "questions.txt"
+DEFAULT_ANSWERS_PATH = OUTPUT_DIR / "answers.txt"
 
-MAX_RUNTIME_SEC = 600
-MAX_FEATURES = 5
+# «N. » / «N) » — после точки/скобки пробел + текст (не путать с «2.1» в тексте)
+_NUMBERED = re.compile(r"^\d+[\).]\s+\S")
 
-
-def read_table(path: Path) -> pd.DataFrame:
-    """
-    Читает csv с автоопределением разделителя.
-    """
-    assert path.exists(), f"Файл не найден: {path}"
-    return pd.read_csv(path, sep=None, engine="python")
+_MD_QUESTION = re.compile(r"^##\s*Question\s+(\d+)\s*$", re.IGNORECASE | re.MULTILINE)
+_MD_ANSWER = re.compile(r"^##\s*Answer\s+(\d+)\s*$", re.IGNORECASE | re.MULTILINE)
 
 
-def load_pyproject() -> dict:
-    assert PYPROJECT_PATH.exists(), "Отсутствует pyproject.toml"
-    with PYPROJECT_PATH.open("rb") as f:
-        return tomllib.load(f)
-
-
-def get_project_dependencies(pyproject: dict) -> list[str]:
-    project = pyproject.get("project", {})
-    deps = project.get("dependencies", [])
-    assert isinstance(deps, list), "project.dependencies в pyproject.toml должен быть списком"
-    return [str(x).lower() for x in deps]
+def _is_numbered_start(line_stripped: str) -> bool:
+    return _NUMBERED.match(line_stripped) is not None
 
 
 def ensure_env_file() -> None:
-    assert ENV_PATH.exists(), "Отсутствует .env"
-
-    content = ENV_PATH.read_text(encoding="utf-8").split('\n')
-    assert max(env_var.startswith("GIGACHAT_CREDENTIALS") for env_var in content), "В .env отсутствует GIGACHAT_CREDENTIALS"
-    assert max(env_var.startswith("GIGACHAT_SCOPE") for env_var in content), "В .env отсутствует GIGACHAT_SCOPE"
-
-def ensure_required_files() -> None:
-    assert RUN_PATH.exists(), "Отсутствует run.py"
-    assert DATA_DIR.exists() and DATA_DIR.is_dir(), "Отсутствует папка data/"
-    assert (DATA_DIR / "train.csv").exists(), "Отсутствует data/train.csv (нужно лишь для запуска локальной проверки)"
-    assert (DATA_DIR / "test.csv").exists(), "Отсутствует data/test.csv (нужно лишь для запуска локальной проверки)"
-    assert (DATA_DIR / "readme.txt").exists(), "Отсутствует data/readme.txt (нужно лишь для запуска локальной проверки)"
-
-
-def ensure_dependencies() -> None:
-    pyproject = load_pyproject()
-    deps = get_project_dependencies(pyproject)
-
-    required_markers = ["catboost", "pandas", "numpy",
-                        "langchain-gigachat", "python-dotenv"]
-    missing = [dep for dep in required_markers if not any(dep in x for x in deps)]
-
-    assert not missing, (
-        "В pyproject.toml отсутствуют обязательные зависимости "
-        f"(или их нельзя однозначно распознать): {missing}"
+    assert ENV_PATH.is_file(), "Нет файла .env"
+    content = ENV_PATH.read_text(encoding="utf-8-sig").splitlines()
+    assert any(ln.strip().startswith("GIGACHAT_CREDENTIALS") for ln in content), (
+        "В .env нет GIGACHAT_CREDENTIALS"
+    )
+    assert any(ln.strip().startswith("GIGACHAT_SCOPE") for ln in content), (
+        "В .env нет GIGACHAT_SCOPE"
     )
 
 
-def clean_output_dir() -> None:
-    if OUTPUT_DIR.exists():
-        shutil.rmtree(OUTPUT_DIR)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+def _has_md_questions(text: str) -> bool:
+    return any(_MD_QUESTION.match(ln.strip()) for ln in text.splitlines())
 
 
-def run_solution() -> tuple[int, float, str, str]:
-    env = os.environ.copy()
+def _has_md_answers(text: str) -> bool:
+    return any(_MD_ANSWER.match(ln.strip()) for ln in text.splitlines())
 
-    start = time.perf_counter()
-    proc = subprocess.run(
-        [sys.executable, "run.py"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=MAX_RUNTIME_SEC,
-        env=env,
+
+def count_questions_line_based(path: Path) -> int:
+    n = len([ln for ln in path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()])
+    assert n > 0, f"В {path} нет непустых строк с вопросами"
+    return n
+
+
+def count_questions_markdown(text: str) -> int:
+    nums: list[int] = []
+    for ln in text.splitlines():
+        m = _MD_QUESTION.match(ln.strip())
+        if m:
+            nums.append(int(m.group(1)))
+    assert nums, "Ожидались заголовки ## Question N"
+    return len(nums)
+
+
+def split_markdown_answers(text: str) -> list[str]:
+    """Блоки между ## Answer N и следующим ## Answer или концом файла."""
+    matches = list(_MD_ANSWER.finditer(text))
+    if not matches:
+        raise AssertionError("Нет заголовков ## Answer N")
+    preamble = text[: matches[0].start()].strip()
+    if preamble:
+        raise AssertionError(f"Перед первым ## Answer не должно быть текста: {preamble[:120]!r}…")
+    items: list[str] = []
+    for i, m in enumerate(matches):
+        body_start = m.end()
+        body_end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[body_start:body_end].strip()
+        items.append(body)
+    return items
+
+
+def split_numbered_answers(text: str) -> list[str]:
+    """Пункт — строка «N. » / «N) »; строки без такого префикса (напр. 2.1) — продолжение."""
+    items: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        head = line.strip()
+        if _is_numbered_start(head):
+            if current:
+                items.append("\n".join(current).strip())
+            current = [line]
+        else:
+            if not current and line.strip():
+                raise AssertionError(
+                    f"Сначала должен быть пронумерованный ответ (строка «N. …»/«N) …»), не: {line[:100]!r}"
+                )
+            if current:
+                current.append(line)
+    if current:
+        items.append("\n".join(current).strip())
+    return [b for b in items if b]
+
+
+def assert_numbered_items(answers: list[str]) -> None:
+    for s in answers:
+        if not _is_numbered_start(s.strip()):
+            raise AssertionError(
+                "Каждый ответ — пронумерованный пункт (начало «N.»/«N)» с непустым текстом), "
+                f"фрагмент: {s[:180]!r}…"
+            )
+
+
+def assert_md_answer_blocks_non_empty(blocks: list[str]) -> None:
+    for i, b in enumerate(blocks, start=1):
+        if not b.strip():
+            raise AssertionError(f"Пустой блок ответа после ## Answer {i}")
+
+
+def validate_pair(questions_path: Path, answers_path: Path) -> None:
+    ensure_env_file()
+    assert questions_path.is_file(), f"Нет файла вопросов: {questions_path}"
+    assert answers_path.is_file(), f"Нет файла ответов: {answers_path}"
+
+    qtext = questions_path.read_text(encoding="utf-8-sig")
+    atext = answers_path.read_text(encoding="utf-8-sig")
+    assert atext.strip(), f"{answers_path} пуст"
+
+    md_q = _has_md_questions(qtext)
+    md_a = _has_md_answers(atext)
+
+    if md_q != md_a:
+        raise AssertionError(
+            "Формат не сочетается: если вопросы с заголовками ## Question N, "
+            "ответы должны быть с ## Answer N (и наоборот); "
+            "либо оба файла в простом виде (пронумерованные строки «1. …»)."
+        )
+
+    if md_q and md_a:
+        nq = count_questions_markdown(qtext)
+        blocks = split_markdown_answers(atext)
+        assert_md_answer_blocks_non_empty(blocks)
+        assert len(blocks) == nq, (
+            f"Число блоков ## Answer ({len(blocks)}) не совпадает с числом ## Question ({nq})"
+        )
+        return
+
+    nq = count_questions_line_based(questions_path)
+    items = split_numbered_answers(atext)
+    assert_numbered_items(items)
+    assert len(items) == nq, (
+        f"Число ответов ({len(items)}) не совпадает с непустыми строками вопросов ({nq})"
     )
-    elapsed = time.perf_counter() - start
-
-    return proc.returncode, elapsed, proc.stdout, proc.stderr
-
-
-def assert_output_files_exist() -> tuple[Path, Path]:
-    train_out = OUTPUT_DIR / "train.csv"
-    test_out = OUTPUT_DIR / "test.csv"
-
-    assert train_out.exists(), "После запуска не найден output/train.csv"
-    assert test_out.exists(), "После запуска не найден output/test.csv"
-
-    assert train_out.stat().st_size > 0, "output/train.csv пустой"
-    assert test_out.stat().st_size > 0, "output/test.csv пустой"
-
-    return train_out, test_out
-
-
-def assert_output_structure(
-    input_train: pd.DataFrame,
-    input_test: pd.DataFrame,
-    output_train: pd.DataFrame,
-    output_test: pd.DataFrame,
-) -> None:
-
-    # 1. Проверка обязательных колонок
-    for col in input_train.columns:
-        assert col in output_train.columns, f"В output/train.csv отсутствует колонка: {col}"
-    for col in input_test.columns:
-        assert col in output_test.columns, f"В output/test.csv отсутствует колонка: {col}"
-
-    # 2. Проверка фичей
-    reserved_train = set(input_train.columns)
-    reserved_test = set(input_test.columns)
-
-    feature_cols_train = [c for c in output_train.columns if c not in reserved_train]
-    feature_cols_test = [c for c in output_test.columns if c not in reserved_test]
-
-    assert feature_cols_train == feature_cols_test, (
-        "Набор признаков в output/train.csv и output/test.csv должен совпадать по именам и порядку.\n"
-        f"train features: {feature_cols_train}\n"
-        f"test features: {feature_cols_test}"
-    )
-
-    assert 1 <= len(feature_cols_train) <= MAX_FEATURES, (
-        f"Количество признаков должно быть от 1 до {MAX_FEATURES}, "
-        f"получено: {len(feature_cols_train)}"
-    )
-
-    # 3. Проверка, что признаки содержат данные
-    for col in feature_cols_train:
-        assert not output_train[col].isna().all(), f"Признак {col} в train полностью NaN"
-        assert not output_test[col].isna().all(), f"Признак {col} в test полностью NaN"
-
-    # 4. Проверка на дубли имен колонок
-    assert output_train.columns.is_unique, "В output/train.csv есть дублирующиеся имена колонок"
-    assert output_test.columns.is_unique, "В output/test.csv есть дублирующиеся имена колонок"
 
 
 def main() -> None:
-    ensure_required_files()
-    ensure_env_file()
-    ensure_dependencies()
-
-    input_train = read_table(DATA_DIR / "train.csv")
-    input_test = read_table(DATA_DIR / "test.csv")
-
-    clean_output_dir()
-
-    try:
-        returncode, elapsed, stdout, stderr = run_solution()
-    except subprocess.TimeoutExpired as e:
-        raise AssertionError(
-            f"Решение превысило лимит времени {MAX_RUNTIME_SEC} секунд"
-        ) from e
-
-    assert returncode == 0, (
-        "run.py завершился с ошибкой.\n"
-        f"Return code: {returncode}\n\n"
-        f"STDOUT:\n{stdout[-5000:]}\n\n"
-        f"STDERR:\n{stderr[-5000:]}"
-    )
-
-    assert elapsed <= MAX_RUNTIME_SEC, (
-        f"Решение работало слишком долго: {elapsed:.2f} сек. "
-        f"Лимит: {MAX_RUNTIME_SEC} сек."
-    )
-
-    train_out_path, test_out_path = assert_output_files_exist()
-
-    output_train = read_table(train_out_path)
-    output_test = read_table(test_out_path)
-
-    assert_output_structure(
-        input_train=input_train,
-        input_test=input_test,
-        output_train=output_train,
-        output_test=output_test,
-    )
-
-    print("OK: submit passed basic checks")
-    print(f"Runtime: {elapsed:.2f} sec")
-    print(f"Generated features: {len(output_test.columns) - len(input_test.columns)}")
-    print(f"Output files: {train_out_path}, {test_out_path}")
+    assert DATA_DIR.is_dir(), "Нет папки data/"
+    assert OUTPUT_DIR.is_dir(), "Нет папки output/"
+    validate_pair(DEFAULT_QUESTIONS_PATH, DEFAULT_ANSWERS_PATH)
+    print("OK: проверки пройдены ( .env, пронумерованные ответы, количество )")
 
 
 if __name__ == "__main__":

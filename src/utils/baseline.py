@@ -1,17 +1,23 @@
-import pandas as pd
-import numpy as np
+from __future__ import annotations
+
+from pathlib import Path
 
 
-def make_baseline_submission(*args):
-    df_train = pd.read_csv("data/train.csv")
-    df_test = pd.read_csv("data/test.csv")
+def _count_questions(questions_path: Path) -> int:
+    if not questions_path.exists():
+        raise FileNotFoundError(questions_path)
+    lines = [ln for ln in questions_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("data/questions.txt: нет непустых строк с вопросами")
+    return len(lines)
 
-    df_train[[f"ft_{i + 1}" for i in range(5)]] = np.random.normal(
-        size=(df_train.shape[0], 5)
+
+def make_baseline_submission() -> None:
+    """Пишет заглушку `output/answers.txt` (по одному пронумерованному ответу на вопрос)."""
+    n = _count_questions(Path("data/questions.txt"))
+    Path("output").mkdir(parents=True, exist_ok=True)
+    out = "\n".join(
+        f"{i + 1}. [замените на реальный ответ: реализуйте агента на GigaChat-2-Max]"
+        for i in range(n)
     )
-    df_test[[f"ft_{i + 1}" for i in range(5)]] = np.random.normal(
-        size=(df_test.shape[0], 5)
-    )
-
-    df_train.to_csv("output/train.csv", index=False)
-    df_test.to_csv("output/test.csv", index=False)
+    Path("output/answers.txt").write_text(out + "\n", encoding="utf-8")

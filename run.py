@@ -1,15 +1,15 @@
-"""Simple entrypoint for running the baseline example."""
+"""Точка входа: `python run.py` — генерация `output/answers.txt`."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 from typing import Any
-from langchain_gigachat.chat_models import GigaChat
+
 from dotenv import load_dotenv
+from langchain_gigachat.chat_models import GigaChat
 
-from src.utils.baseline import make_baseline_submission  # пример, как можно сделать успешный сабмит
-
+from src.utils.baseline import make_baseline_submission
 
 DATA_DIR = Path("data")
 OUTPUT_DIR = Path("output")
@@ -29,17 +29,19 @@ def build_gigachat(config: dict[str, Any]) -> GigaChat:
         scope=scope,
         model=gc_cfg.get("model", "GigaChat-2-Max"),
         temperature=float(gc_cfg.get("temperature", 0.2)),
-        timeout=int(gc_cfg.get("timeout", 60)),
+        timeout=int(gc_cfg.get("timeout", 120)),
         verify_ssl_certs=bool(gc_cfg.get("verify_ssl_certs", False)),
     )
 
 
 def main() -> None:
     load_dotenv()
+    # Базовая заглушка: создаёт `output/answers.txt` с тем же числом пунктов, что вопросов.
+    # Замените на реального агента.
     make_baseline_submission()
 
-    # gigachat = build_gigachat()
-    # make_submission(gigachat)
+    # _ = build_gigachat({})
+    # your_agent.run(_)
 
 
 if __name__ == "__main__":
