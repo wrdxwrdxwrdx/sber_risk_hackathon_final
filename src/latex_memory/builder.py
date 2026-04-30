@@ -178,7 +178,7 @@ class LatexMemoryBuilder:
             object_id = label or f"{item.kind}_{counters[item.kind]:03d}"
             path = item.path or self._extract_graphics_path(raw)
             caption = item.caption or self._extract_caption(raw)
-            nearby_text = self._nearby_text(lines_by_file, item.source)
+            nearby_text = self._nearby_text(lines_by_file, item.source, window=10 if item.kind in {"table", "figure"} else 5)
             analysis = self._match_figure_analysis(object_id, label, path, figure_analysis)
 
             objects.append(
@@ -189,7 +189,7 @@ class LatexMemoryBuilder:
                     section_path=self._section_path_for_item(item),
                     label=label,
                     title=item.title,
-                    latex=raw if item.kind == "equation" else None,
+                    latex=raw if item.kind in {"equation", "table", "algorithm"} else None,
                     path=path,
                     caption=caption,
                     nearby_text=nearby_text,

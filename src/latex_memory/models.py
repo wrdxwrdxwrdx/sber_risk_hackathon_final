@@ -118,6 +118,24 @@ class SearchHit:
 
 
 @dataclass
+class QuestionPlan:
+    question_type: str
+    requires: list[str] = field(default_factory=list)
+    entities: list[str] = field(default_factory=list)
+    constraints: dict[str, str] = field(default_factory=dict)
+    operations: list[str] = field(default_factory=list)
+    completeness: Literal["single", "multiple", "all"] = "single"
+    search_queries: list[str] = field(default_factory=list)
+
+    @property
+    def needs_exhaustive_search(self) -> bool:
+        return self.completeness == "all" or any(
+            op in self.operations
+            for op in ("count", "co_citation", "list_all", "substitute_parameters")
+        )
+
+
+@dataclass
 class EvidenceFact:
     fact: str
     source_id: str

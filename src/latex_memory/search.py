@@ -13,9 +13,13 @@ from src.latex_memory.models import (
     LatexMemory,
     LatexObject,
     LatexTopic,
+    QuestionPlan,
     SearchHit,
 )
 from src.latex_memory.normalization import extract_keywords, important_sentences, normalize_whitespace
+from src.latex_memory.planner import QuestionPlanner
+from src.latex_memory.tools import SpecializedRetrievalTools
+from src.latex_memory.verifier import EvidenceVerifier
 
 
 class TfidfStore:
@@ -201,6 +205,9 @@ class QuestionEvidenceBuilder:
         self.memory = memory
         self.llm = llm
         self.retriever = LocalLatexRetriever(memory)
+        self.planner = QuestionPlanner(llm=llm)
+        self.tools = SpecializedRetrievalTools(memory)
+        self.verifier = EvidenceVerifier()
 
     def build(
         self,
@@ -210,9 +217,17 @@ class QuestionEvidenceBuilder:
         max_chunks: int = 7,
         max_objects: int = 5,
     ) -> EvidencePack:
-        hits = self.retriever.search(question)
+        plan = self.planner.plan(question, use_llm=False)
+        if plan.needs_exhaustive_search:
+            max_topics = max(max_topics, 6)
+            max_chunks = max(max_chunks, 12)
+            max_objects = max(max_objects, 16)
+
+        hits = self._planned_search(question, plan)
+        tool_hits, tool_facts = self.tools.run(question, plan)
+        hits = self._deduplicate_hits([*tool_hits, *hits])
         candidates = self._hits_to_candidates(hits)
-        selected = self._llm_select(question, candidates) if use_llm and self.llm else {}
+        selected = self._llm_select(question, candidates, plan) if use_llm and self.llm else {}
         topics, chunks, objects = self._select_items(
             hits=hits,
             selected=selected,
@@ -220,16 +235,60 @@ class QuestionEvidenceBuilder:
             max_chunks=max_chunks,
             max_objects=max_objects,
         )
+        objects = self._ensure_required_object_types(plan, objects, hits, max_objects)
         chunks, objects = self._expand_neighbors(chunks, objects)
-        key_facts = self._extract_facts(question, chunks, objects, selected)
+        key_facts = self._deduplicate_facts([
+            *tool_facts,
+            *self._extract_facts(question, chunks, objects, selected, plan),
+        ])
+        pack = EvidencePack(
+            question=question,
+            question_type=plan.question_type,
+            topics=topics,
+            chunks=chunks,
+            objects=objects,
+            key_facts=key_facts,
+            confidence=0.0,
+            missing_info=[],
+        )
+        verification = self.verifier.verify(plan, pack)
+        if not verification.enough and verification.followup_queries:
+            followup_hits = self._planned_search(" ".join(verification.followup_queries), plan)
+            hits = self._deduplicate_hits([*hits, *followup_hits])
+            topics, chunks, objects = self._select_items(
+                hits=hits,
+                selected=selected,
+                max_topics=max_topics,
+                max_chunks=max_chunks,
+                max_objects=max_objects,
+            )
+            objects = self._ensure_required_object_types(plan, objects, hits, max_objects)
+            chunks, objects = self._expand_neighbors(chunks, objects)
+            key_facts = self._deduplicate_facts([
+                *tool_facts,
+                *self._extract_facts(question, chunks, objects, selected, plan),
+            ])
+            pack = EvidencePack(
+                question=question,
+                question_type=plan.question_type,
+                topics=topics,
+                chunks=chunks,
+                objects=objects,
+                key_facts=key_facts,
+                confidence=0.0,
+                missing_info=verification.missing,
+            )
+            verification = self.verifier.verify(plan, pack)
+
         confidence = self._estimate_confidence(hits, selected, key_facts)
         missing = []
+        missing.extend(verification.missing)
         if not chunks and not objects:
             missing.append("No relevant LaTeX evidence was found by local retrieval.")
 
         return EvidencePack(
             question=question,
-            question_type=classify_question(question),
+            question_type=plan.question_type,
             topics=topics,
             chunks=chunks,
             objects=objects,
@@ -237,6 +296,20 @@ class QuestionEvidenceBuilder:
             confidence=confidence,
             missing_info=missing,
         )
+
+    def _planned_search(self, question: str, plan: QuestionPlan) -> list[SearchHit]:
+        queries = list(dict.fromkeys([question, *plan.search_queries]))
+        hits: list[SearchHit] = []
+        for query in queries[:10]:
+            hits.extend(
+                self.retriever.search(
+                    query,
+                    topic_k=12 if plan.needs_exhaustive_search else 8,
+                    chunk_k=24 if plan.needs_exhaustive_search else 12,
+                    object_k=24 if plan.needs_exhaustive_search else 8,
+                )
+            )
+        return self._deduplicate_hits(hits)
 
     def _hits_to_candidates(self, hits: list[SearchHit]) -> dict[str, list[dict[str, Any]]]:
         topic_map = self.memory.topic_by_id()
@@ -285,8 +358,13 @@ class QuestionEvidenceBuilder:
                 )
         return {"topics": topics, "chunks": chunks, "objects": objects}
 
-    def _llm_select(self, question: str, candidates: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
-        prompt = self._selection_prompt(question, candidates)
+    def _llm_select(
+        self,
+        question: str,
+        candidates: dict[str, list[dict[str, Any]]],
+        plan: QuestionPlan,
+    ) -> dict[str, Any]:
+        prompt = self._selection_prompt(question, candidates, plan)
         try:
             print("LLM retrieval planner call...")
             response = self.llm.invoke(prompt)
@@ -295,17 +373,26 @@ class QuestionEvidenceBuilder:
         except Exception:
             return {}
 
-    def _selection_prompt(self, question: str, candidates: dict[str, list[dict[str, Any]]]) -> str:
+    def _selection_prompt(
+        self,
+        question: str,
+        candidates: dict[str, list[dict[str, Any]]],
+        plan: QuestionPlan,
+    ) -> str:
         payload = json.dumps(candidates, ensure_ascii=False, indent=2)
+        plan_payload = json.dumps(plan.__dict__, ensure_ascii=False, indent=2)
         return f"""You are a retrieval planner for scientific paper QA.
 
 Question:
 {question}
 
+Question retrieval plan:
+{plan_payload}
+
 Candidate LaTeX evidence:
 {payload}
 
-Select only evidence needed to answer the question. Extract short question-focused facts.
+Select all evidence needed to answer the exact question. If the question asks for all/list/count/both, keep enough evidence for a complete answer. Extract short question-focused facts.
 Do not answer the question. Return valid JSON with this schema:
 {{
   "question_type": "factual|global|formula|figure|table|method|comparison|citation",
@@ -364,6 +451,36 @@ Do not answer the question. Return valid JSON with this schema:
         objects = [object_map[x] for x in selected_objects[:max_objects]]
         return topics, chunks, objects
 
+    def _ensure_required_object_types(
+        self,
+        plan: QuestionPlan,
+        objects: list[LatexObject],
+        hits: list[SearchHit],
+        max_objects: int,
+    ) -> list[LatexObject]:
+        required: set[str] = set()
+        if "equations" in plan.requires:
+            required.add("equation")
+        if "figures" in plan.requires:
+            required.add("figure")
+        if "tables" in plan.requires:
+            required.add("table")
+        if "citations" in plan.requires:
+            required.add("citation")
+        if "references" in plan.requires:
+            required.add("reference")
+        present = {obj.type for obj in objects}
+        object_map = self.memory.object_by_id()
+        object_ids = {obj.object_id for obj in objects}
+        for wanted in sorted(required - present):
+            for hit in hits:
+                obj = object_map.get(hit.id) if hit.kind == "object" else None
+                if obj and obj.type == wanted and obj.object_id not in object_ids:
+                    objects.append(obj)
+                    object_ids.add(obj.object_id)
+                    break
+        return objects[: max(max_objects, len(required))]
+
     def _expand_neighbors(
         self,
         chunks: list[LatexChunk],
@@ -392,6 +509,7 @@ Do not answer the question. Return valid JSON with this schema:
         chunks: list[LatexChunk],
         objects: list[LatexObject],
         selected: dict[str, Any],
+        plan: QuestionPlan,
     ) -> list[EvidenceFact]:
         facts: list[EvidenceFact] = []
         for item in selected.get("key_facts", []):
@@ -407,8 +525,9 @@ Do not answer the question. Return valid JSON with this schema:
                         importance=item.get("importance", "medium"),
                     )
                 )
+        limit = 26 if plan.needs_exhaustive_search else 12
         if facts:
-            return facts[:10]
+            return facts[:limit]
 
         for obj in objects:
             if obj.caption:
@@ -418,13 +537,29 @@ Do not answer the question. Return valid JSON with this schema:
             if obj.nearby_text:
                 for sentence in important_sentences(obj.nearby_text, question, limit=2):
                     facts.append(EvidenceFact(fact=sentence, source_id=obj.object_id))
-            if obj.latex and classify_question(question) == "formula":
+            if obj.type == "citation" and obj.caption:
+                facts.append(EvidenceFact(fact=f"Citation block: {obj.caption}", source_id=obj.object_id, importance="high"))
+            if obj.type == "reference" and obj.nearby_text:
+                facts.append(EvidenceFact(fact=obj.nearby_text[:700], source_id=obj.object_id, importance="high"))
+            if obj.latex and ("equations" in plan.requires or plan.question_type == "formula"):
                 facts.append(EvidenceFact(fact=f"Formula LaTeX: {obj.latex[:700]}", source_id=obj.object_id, importance="high"))
 
         for chunk in chunks:
+            if "complete_parameter_list" in plan.operations and re.search(
+                r"conformal weight|line label|primary|representation|h_",
+                chunk.search_text,
+                flags=re.IGNORECASE,
+            ):
+                facts.append(
+                    EvidenceFact(
+                        fact=f"Candidate complete table/list evidence: {(chunk.normalized_text or chunk.raw_latex)[:1200]}",
+                        source_id=chunk.chunk_id,
+                        importance="high",
+                    )
+                )
             for sentence in important_sentences(chunk.normalized_text, question, limit=2):
                 facts.append(EvidenceFact(fact=sentence, source_id=chunk.chunk_id))
-        return facts[:10]
+        return facts[:limit]
 
     def _estimate_confidence(
         self,
@@ -444,6 +579,25 @@ Do not answer the question. Return valid JSON with this schema:
         margin = max(0.0, top - second)
         fact_bonus = min(0.25, len(facts) * 0.035)
         return round(max(0.1, min(0.95, top + margin + fact_bonus)), 3)
+
+    def _deduplicate_hits(self, hits: list[SearchHit]) -> list[SearchHit]:
+        dedup: dict[tuple[str, str], SearchHit] = {}
+        for hit in hits:
+            key = (hit.kind, hit.id)
+            if key not in dedup or hit.score > dedup[key].score:
+                dedup[key] = hit
+        return sorted(dedup.values(), reverse=True, key=lambda hit: hit.score)
+
+    def _deduplicate_facts(self, facts: list[EvidenceFact]) -> list[EvidenceFact]:
+        seen: set[tuple[str, str]] = set()
+        result: list[EvidenceFact] = []
+        for fact in facts:
+            key = (fact.source_id, normalize_whitespace(fact.fact)[:220])
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(fact)
+        return result[:30]
 
 
 def classify_question(question: str) -> str:

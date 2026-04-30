@@ -111,7 +111,9 @@ def answer_from_pack(question: str, pack: EvidencePack, llm: Any | None = None) 
     if llm is None:
         return fallback_answer(pack)
     prompt = f"""You answer questions about a scientific paper.
-Use only the provided evidence. If evidence is insufficient, say that the answer is not found in the provided context.
+Use only the provided evidence and perform simple symbolic substitution/counting when the evidence explicitly supports it.
+Answer the exact task: if it asks for all/list/both, provide every supported item; if it asks for a formula, write the formula; if it asks about a figure, describe the figure using caption/visual evidence.
+If evidence is insufficient, name exactly what is missing instead of giving a generic refusal.
 Be concise and precise.
 
 {context}

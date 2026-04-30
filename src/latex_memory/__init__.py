@@ -7,7 +7,9 @@ from src.latex_memory.models import (
     LatexMemory,
     LatexObject,
     LatexTopic,
+    QuestionPlan,
 )
+from src.latex_memory.planner import QuestionPlanner
 from src.latex_memory.search import QuestionEvidenceBuilder
 
 __all__ = [
@@ -17,5 +19,7 @@ __all__ = [
     "LatexMemoryBuilder",
     "LatexObject",
     "LatexTopic",
+    "QuestionPlan",
+    "QuestionPlanner",
     "QuestionEvidenceBuilder",
 ]
